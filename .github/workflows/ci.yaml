@@ -1,0 +1,99 @@
+name: phase-gates
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  foundation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45 # Sequential real-service recovery and avatar/browser gates plus cold setup.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The upgrade drill builds the exact supported prior commit.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.21.0
+      - run: npm install --prefix .cache/pnpm-cli --cache .cache/npm --no-audit --no-fund pnpm@12.11.2
+      - run: echo "$GITHUB_WORKSPACE/.cache/pnpm-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: pnpm install --frozen-lockfile --state-dir .cache/pnpm-state
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm test:load:harness
+      - run: pnpm test:setup:guards
+      - run: pnpm test:foundation:http
+      - run: pnpm infra:config
+      - run: pnpm test:integration:infra
+      - run: pnpm infra:up
+      - run: pnpm test:integration:foundation
+      - run: pnpm db:migrate
+      - run: pnpm test:integration:auth
+      - run: pnpm test:integration:conversations
+      - run: pnpm test:integration:messaging
+      - run: pnpm test:integration:sync
+      - run: pnpm test:failure:gateway
+      - run: pnpm test:failure:outbox
+      - run: pnpm infra:scanner
+      - run: pnpm test:integration:attachments
+      - run: pnpm test:integration:avatars
+      - run: pnpm test:integration:safety
+      - run: pnpm infra:media
+      - run: pnpm test:integration:calls
+      - run: pnpm test:integration:operations
+      - run: pnpm test:restore
+      - run: pnpm test:upgrade
+      - name: Prepare pinned optional telemetry tools
+        run: |
+          docker --config .cache/docker compose -f infra/compose/compose.yaml --profile telemetry build telemetry-relay
+          docker --config .cache/docker compose -f infra/compose/compose.yaml --profile telemetry pull collector prometheus alertmanager
+      - run: pnpm test:integration:broker-setup
+      - run: pnpm test:failure:dependencies
+      - run: pnpm test:integration:e2e-lifecycle
+      - run: pnpm exec playwright install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:a11y
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:ui
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:auth
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:conversations
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:messaging
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:sync
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:attachments
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:avatars
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:safety
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:journey
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: pnpm test:e2e:upgrade
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .cache/ms-playwright
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: infra/processor
+      - run: pnpm audit --prod --audit-level high
+      - if: failure()
+        run: pnpm exec tsx scripts/infra.ts diagnose
+      - if: failure()
+        run: docker --config .cache/docker compose -f infra/compose/compose.yaml exec -T rabbitmq rabbitmq-diagnostics -q alarms
+      - if: failure()
+        run: docker --config .cache/docker compose -f infra/compose/compose.yaml logs --tail 100
+      - if: always()
+        run: pnpm infra:down
